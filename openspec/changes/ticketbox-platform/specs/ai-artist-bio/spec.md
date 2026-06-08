@@ -19,15 +19,15 @@ An ORGANIZER SHALL be able to upload a PDF file for a concert, triggering automa
 After a PDF upload, the system SHALL process the file in the background: extract text, call the AI model, and store the generated bio.
 
 #### Scenario: Successful text extraction and AI generation
-- **WHEN** the background processor extracts non-empty text from the PDF and calls the Claude API
+- **WHEN** the background processor extracts non-empty text from the PDF and calls the Gemini API
 - **THEN** the system stores the generated bio in `concerts.artist_bio`, sets bio status to COMPLETE, and the bio appears on the public concert detail page
 
 #### Scenario: Image-only PDF with no extractable text
 - **WHEN** the background processor extracts zero or fewer than 50 characters from the PDF
 - **THEN** the system sets bio status to FAILED, stores an error reason "Text extraction failed — please upload a text-based PDF", and surfaces the error in the admin dashboard
 
-#### Scenario: Claude API call fails
-- **WHEN** the Claude API returns an error or times out during bio generation
+#### Scenario: Gemini API call fails
+- **WHEN** the Gemini API returns an error or times out during bio generation
 - **THEN** the system retries up to 2 times with exponential backoff; if all retries fail, bio status is set to FAILED with reason "AI generation failed — please try again"
 
 ### Requirement: Generated bio is displayed on the concert detail page

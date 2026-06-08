@@ -11,27 +11,23 @@ The system SHALL support initiating a payment session through either VNPAY or Mo
 - **WHEN** a user selects MoMo and submits a purchase request
 - **THEN** the system creates a pending order, calls the MoMo API to create a payment URL, and returns the redirect URL to the client within 2 seconds
 
-### Requirement: Payment result is confirmed via gateway callback
-The system SHALL process the payment gateway's callback (webhook or redirect) to confirm or reject the payment and update the order accordingly.
+### Requirement: Payment result is confirmed synchronously (Mock Gateway)
+For the scope of the project, the system SHALL process the payment synchronously. The gateway acts as a mocked service returning an immediate success or failure response.
 
-#### Scenario: Successful payment callback
-- **WHEN** the payment gateway sends a successful payment notification
-- **THEN** the system verifies the gateway signature, marks the order as PAID, and triggers e-ticket generation and notification — inventory was already decremented at order creation and requires no further change
+#### Scenario: Successful synchronous payment
+- **WHEN** the backend calls the mock payment gateway and receives a success response
+- **THEN** the system marks the order as PAID, and triggers e-ticket generation and notification
 
-#### Scenario: Failed payment callback
-- **WHEN** the payment gateway sends a failed or cancelled payment notification
+#### Scenario: Failed synchronous payment
+- **WHEN** the backend calls the mock payment gateway and receives a failure response
 - **THEN** the system marks the order as FAILED, releases the inventory reservation, and the user is informed of the failure
-
-#### Scenario: Invalid gateway signature on callback
-- **WHEN** a callback arrives with an invalid or missing signature
-- **THEN** the system returns HTTP 400, discards the callback, and does not change order status
 
 ### Requirement: Each purchase attempt is idempotent
 The system SHALL prevent a user from being charged twice for the same purchase attempt, regardless of client retries or network interruptions.
 
-#### Scenario: Duplicate purchase request within TTL
+#### Scenario: Duplicate purchase request within TTL (DB Validated)
 - **WHEN** a client sends a purchase request with the same Idempotency-Key header within 24 hours
-- **THEN** the system returns the result of the original request (same order ID, same status) without initiating a new payment session
+- **THEN** the system checks Redis for the cached result. Before returning success, it verifies the order actually exists in the PostgreSQL database. If verified, it returns the cached result without initiating a new payment session. If the DB record is missing (due to a previous transaction rollback), it ignores the cache and returns an error.
 
 #### Scenario: New purchase after TTL expiry
 - **WHEN** a client sends a purchase request with an Idempotency-Key that expired more than 24 hours ago
@@ -41,11 +37,15 @@ The system SHALL prevent a user from being charged twice for the same purchase a
 - **WHEN** a client submits a purchase request without the Idempotency-Key header
 - **THEN** the system generates and assigns an idempotency key server-side, and includes it in the response headers
 
-### Requirement: Circuit breaker protects against gateway failures
-The system SHALL use a circuit breaker to prevent cascading failures when VNPAY or MoMo is consistently unavailable.
+### Requirement: Circuit breaker, Bulkhead, and Timeouts protect against gateway failures
+The system SHALL use a circuit breaker, bulkhead, and strict timeouts to prevent cascading failures when VNPAY or MoMo is consistently unavailable or extremely slow.
 
-#### Scenario: Circuit breaker opens after threshold failures
-- **WHEN** 5 or more payment gateway calls fail within a 10-second window
+#### Scenario: Bulkhead prevents thread pool exhaustion
+- **WHEN** a sudden spike causes more than 20 concurrent payment creation calls to VNPAY/MoMo
+- **THEN** the `@Bulkhead` immediately rejects the 21st request with HTTP 503 without waiting, protecting server thread pools
+
+#### Scenario: Circuit breaker opens after threshold failures or timeouts
+- **WHEN** 5 or more payment gateway calls fail or exceed the 3-second `@Timeout` limit within a 10-second window
 - **THEN** the circuit breaker transitions to OPEN state and subsequent purchase attempts receive HTTP 503 "Payment temporarily unavailable" without attempting to call the gateway
 
 #### Scenario: Circuit breaker probes gateway after cooldown
@@ -56,25 +56,9 @@ The system SHALL use a circuit breaker to prevent cascading failures when VNPAY 
 - **WHEN** the payment circuit breaker is OPEN
 - **THEN** concert browsing, ticket availability queries, check-in, and admin functions continue to operate normally
 
-### Requirement: Payment timeout is handled without double-charging
-The system SHALL distinguish between two distinct timeout scenarios: failure before the user pays (URL creation timeout) and failure after the user pays (webhook delivery timeout). Each is handled differently.
+### Requirement: Payment timeout is handled synchronously
+The system SHALL treat a timeout during the payment API call as a strict failure, assuming the synchronous mock gateway did not process the charge.
 
-#### Scenario: Payment URL creation times out (user has not yet paid)
-- **WHEN** the backend call to the gateway to create a payment session does not respond within the configured timeout (10 seconds)
-- **THEN** the system marks the order as FAILED, restores inventory (remaining += quantity), and returns HTTP 503 to the client — the client never received a payment URL so the user was never redirected and has definitely not been charged; they must start a new purchase attempt
-
-#### Scenario: Webhook delivery times out (user may have already paid)
-- **WHEN** the user was successfully redirected to the gateway, completed payment on the gateway's page, but the gateway's webhook notification does not reach the backend within the expected window
-- **THEN** the system marks the order as PENDING_CONFIRMATION and does NOT restore inventory — the user may have been charged and the seat must remain reserved until the true outcome is known
-
-#### Scenario: Order reconciled via webhook after delivery timeout — payment succeeded
-- **WHEN** the payment gateway sends a delayed webhook confirming successful payment for a PENDING_CONFIRMATION order
-- **THEN** the system verifies the signature, marks the order as PAID, and triggers e-ticket generation and notification — inventory remains decremented (correct), no duplicate charge occurs
-
-#### Scenario: Order reconciled via webhook after delivery timeout — payment failed
-- **WHEN** the payment gateway sends a delayed webhook confirming payment failure for a PENDING_CONFIRMATION order
-- **THEN** the system marks the order as FAILED and restores inventory (remaining += quantity) so the seats become available again
-
-#### Scenario: No webhook received within expiry window
-- **WHEN** an order remains in PENDING_CONFIRMATION status for more than 15 minutes with no webhook received
-- **THEN** the background expiry job marks the order as EXPIRED and restores inventory — the user must contact support or start a new purchase attempt
+#### Scenario: Payment API times out
+- **WHEN** the backend call to the gateway does not respond within the strict `@Timeout` limit (e.g., 3 seconds)
+- **THEN** the system marks the order as FAILED, restores inventory (remaining += quantity), and returns HTTP 503 to the client. The user must start a new purchase attempt
