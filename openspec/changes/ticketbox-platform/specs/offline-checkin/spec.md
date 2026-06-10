@@ -38,9 +38,21 @@ The checker mobile app SHALL record check-ins locally and provide pass/fail deci
 - **WHEN** a CHECKER scans the same QR code twice while offline
 - **THEN** the app detects the duplicate in local SQLite and displays "ALREADY USED" for the second scan
 
+#### Scenario: Wrong Gate scan
+- **WHEN** a CHECKER scans a ticket assigned to a different physical gate or zone
+- **THEN** the app immediately rejects the ticket with "WRONG GATE — Direct user to Gate X" (mitigates multi-device double-entry offline)
+
+#### Scenario: Revoked ticket scanned offline
+- **WHEN** a CHECKER scans a ticket that was refunded or flagged as stolen prior to going offline
+- **THEN** the app checks its locally synced revocation list and rejects the ticket with "INVALID — Ticket Revoked"
+
+#### Scenario: Checker monitors offline queue size
+- **WHEN** the app has offline check-ins queued for sync
+- **THEN** the app displays a clear visual sync counter (e.g., "☁️ 42 Pending") to event staff so managers can direct them to connectivity zones if the queue grows too large
+
 #### Scenario: App reconnects after offline period
 - **WHEN** the device regains network connectivity
-- **THEN** the app automatically flushes all PENDING_SYNC check-ins to the backend via `POST /checkins/batch` within 30 seconds
+- **THEN** the app automatically flushes all PENDING_SYNC check-ins to the backend via `POST /checkins/batch` in chunks of 50 records, using exponential backoff on failure, within 30 seconds
 
 ### Requirement: Offline check-in sync is idempotent and conflict-free
 The backend SHALL process batched offline check-ins without creating duplicate records or allowing a ticket to be marked as checked-in more than once.
@@ -89,7 +101,7 @@ The checker mobile app SHALL require a valid CHECKER-role JWT to access QR scann
 
 #### Scenario: Checker accesses app with valid credentials
 - **WHEN** a CHECKER logs in with valid credentials
-- **THEN** the app loads the QR scanner and pre-downloads the HMAC signing key for offline JWT verification; the key is stored in device secure storage (Keychain on iOS, Keystore on Android)
+- **THEN** the app loads the QR scanner, pre-downloads the Public Key for offline asymmetric JWT verification, and pulls the latest ticket revocation blacklist. The Public Key is stored in device secure storage (Keychain on iOS, Keystore on Android)
 
 #### Scenario: AUDIENCE user attempts to access checker app
 - **WHEN** a user with AUDIENCE role authenticates into the checker app

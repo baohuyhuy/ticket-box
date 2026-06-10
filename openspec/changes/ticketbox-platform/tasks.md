@@ -3,7 +3,7 @@
 - [ ] 1.1 Initialize Spring Boot 4 project with Gradle Groovy DSL (Java 25, Spring Web, Spring Security, Spring Data JPA, Spring Mail, Spring Scheduling)
 - [ ] 1.2 Create `docker-compose.yml` with services: `api`, `postgres`, `redis`, `nginx`
 - [ ] 1.3 Configure `application.yml` with profiles: `dev`, `test`; wire PostgreSQL and Redis connection properties
-- [ ] 1.4 Add core Gradle dependencies: Resilience4j, jjwt, Apache PDFBox, OpenCSV, Anthropic Java SDK (or HTTP client for Claude API)
+- [ ] 1.4 Add core Gradle dependencies: Resilience4j, jjwt, Apache PDFBox, Spring Batch, CSV parsing support, Anthropic Java SDK (or HTTP client for Claude API)
 - [ ] 1.5 Initialize React/Next.js frontend project (`ticketbox-web`) with TypeScript and Tailwind CSS
 - [ ] 1.6 Initialize React Native project (`ticketbox-checker`) for the mobile check-in app
 - [ ] 1.7 Set up Nginx reverse proxy config: route `/api/**` → Spring Boot, `/` → Next.js
@@ -19,8 +19,8 @@
 - [ ] 2.6 Create migration: `order_items` table (`id`, `order_id`, `ticket_type_id`, `quantity`)
 - [ ] 2.7 Create migration: `tickets` table (`id`, `order_id`, `ticket_type_id`, `user_id`, `qr_token`, `checked_in`, `checked_in_at`)
 - [ ] 2.8 Create migration: `checkins` table (`id`, `ticket_id`, `checker_id`, `checked_in_at`, `device_id`, `synced_at`); unique constraint on `ticket_id`
-- [ ] 2.9 Create migration: `vip_guests` table (`id`, `concert_id`, `name`, `phone_normalized`, `sponsor`, `entered`, `entered_at`)
-- [ ] 2.10 Add indexes: `orders(user_id, concert_id)`, `tickets(qr_token)` unique, `order_items(order_id, ticket_type_id)`, `vip_guests(concert_id, phone_normalized)` unique
+- [ ] 2.9 Create migration: `vip_guests` table (`id`, `concert_id`, `sponsor_employee_id`, `email`, `name`, `phone_normalized`, `sponsor`, `entered`, `entered_at`)
+- [ ] 2.10 Add indexes: `orders(user_id, concert_id)`, `tickets(qr_token)` unique, `order_items(order_id, ticket_type_id)`, `vip_guests(concert_id, sponsor_employee_id)` unique when `sponsor_employee_id` is present, `vip_guests(concert_id, email)` unique when `sponsor_employee_id` is absent
 - [ ] 2.11 Create migration: `checkin_conflicts` table (`id`, `ticket_id`, `attempted_by` (checker user_id), `attempted_at`, `device_id`, `winning_checked_in_at`); index on `ticket_id` and `attempted_by`
 
 ## 3. Authentication & RBAC
@@ -132,15 +132,16 @@
 
 ## 13. VIP Guest CSV Import
 
-- [ ] 13.1 Implement `VipGuestImportJob` `@Scheduled` at `0 0 2 * * *` (02:00 daily): scan configured import directory for CSV files
-- [ ] 13.2 Implement CSV parser using OpenCSV: case-insensitive header mapping, trim whitespace, skip blank rows
-- [ ] 13.3 Implement idempotent upsert: `INSERT INTO vip_guests ... ON CONFLICT (concert_id, phone_normalized) DO UPDATE SET ...`
-- [ ] 13.4 Implement per-row error handling: catch parse/validation exceptions per row; log row number and reason; continue to next row
-- [ ] 13.5 Implement file-level error handling: if CSV is entirely unparseable, move to `import-errors/` archive dir; log alert
-- [ ] 13.6 Log import summary after each run: total rows processed, inserted, updated, skipped, errored
-- [ ] 13.7 Implement `GET /api/vip-guests` — CHECKER only; search by `concertId` + `q` (phone exact match after normalization, or name fuzzy match using `unaccent()` + `ilike`); return list of matches with `id`, `name`, `phone_normalized` (partial), `entered`, `entered_at`
-- [ ] 13.8 Implement `POST /api/vip-guests/{id}/enter` — CHECKER only; conditional `UPDATE vip_guests SET entered=true, entered_at=now() WHERE id=? AND entered=false`; return 409 if 0 rows affected (already admitted)
-- [ ] 13.9 Write test: process same CSV twice — assert no duplicates in DB; process CSV with bad rows — assert valid rows inserted
+- [ ] 13.1 Implement `VipGuestImportScheduler` `@Scheduled` at `0 0 2 * * *` (02:00 daily): scan configured import directory and launch a Spring Batch job for each CSV file
+- [ ] 13.2 Implement Spring Batch `FlatFileItemReader`/tokenizer mapping: case-insensitive headers, trim whitespace, skip blank rows, support files up to 50,000 rows
+- [ ] 13.3 Implement chunk-oriented processing with commit size 500 so large imports do not run as one long transaction
+- [ ] 13.4 Implement idempotent upsert: use `(concert_id, sponsor_employee_id)` when present, otherwise `(concert_id, email)`, and update existing guest contact fields instead of inserting duplicates
+- [ ] 13.5 Implement per-row skip policy: catch parse/validation exceptions per row; log row number and reason; continue to the next row
+- [ ] 13.6 Implement file-level error handling: if CSV is entirely unparseable, fail the batch step, move the file to `import-errors/` archive dir, and alert admins
+- [ ] 13.7 Log Spring Batch import summary after each run: total rows read, inserted, updated, skipped, errored, and final job status
+- [ ] 13.8 Implement `GET /api/vip-guests` — CHECKER only; search by `concertId` + `q` (phone exact match after normalization, or name fuzzy match using `unaccent()` + `ilike`); return list of matches with `id`, `name`, `phone_normalized` (partial), `entered`, `entered_at`
+- [ ] 13.9 Implement `POST /api/vip-guests/{id}/enter` — CHECKER only; conditional `UPDATE vip_guests SET entered=true, entered_at=now() WHERE id=? AND entered=false`; return 409 if 0 rows affected (already admitted)
+- [ ] 13.10 Write tests: process same CSV twice and assert no duplicates; process CSV with bad rows and assert valid rows inserted; process a 50,000-row CSV and assert chunked commits complete without one long transaction
 
 ## 14. Admin Web Dashboard (Frontend)
 

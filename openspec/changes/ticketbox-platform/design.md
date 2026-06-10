@@ -68,30 +68,31 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ---
 
-### D5 — Rate Limiting: Token Bucket in Redis (Lua Script)
+### D5 — Rate Limiting: Token Bucket via Bucket4j (Spring Boot Integration)
 
-**Decision:** Each API endpoint (especially `POST /tickets/purchase`) has a Token Bucket enforced by a Lua script executed atomically in Redis. Buckets are keyed by IP and by authenticated `user_id`. Exceeded requests receive `429 Too Many Requests` with `Retry-After`.
+**Decision:** Each API endpoint (especially `POST /tickets/purchase`) has a Token Bucket rate limit enforced by the **Bucket4j** library backed by Redis. Buckets are keyed by IP and by authenticated `user_id`. Exceeded requests receive `429 Too Many Requests` with `Retry-After`.
 
 **Alternatives considered:**
-- *Fixed Window*: Simple but bursty at window boundary — a user can double the allowed rate by timing requests across the window edge.
-- *Sliding Window Log*: Accurate but stores a timestamp per request — high memory cost at 80k users.
-- *Leaky Bucket*: Smooths output but queues requests, adding latency under load.
+- _Custom Lua Scripts in Redis_: Highly performant but difficult to write, test, and maintain for a university project. Bucket4j provides the same algorithm out-of-the-box.
+- _Fixed Window_: Simple but bursty at window boundary.
 
-**Rationale:** Token Bucket allows short bursts (natural user behavior) while capping sustained rate. Lua script atomicity in Redis means no race conditions between check and consume. Per-IP + per-user dual keying blocks both anonymous bots and authenticated multi-account abuse.
+**Rationale:** Token Bucket allows short bursts (natural user behavior) while capping sustained rate. Bucket4j natively handles the atomic token consumption in Redis, saving significant development time compared to writing custom Lua scripts, while still preventing race conditions.
 
 ---
 
-### D6 — Payment Reliability: Circuit Breaker (Resilience4j) + Idempotency Keys
+### D6 — Payment Reliability: Circuit Breaker, Bulkhead, Timeouts + DB-Validated Idempotency Keys
 
 **Decision:**
 - *Circuit Breaker*: Resilience4j `@CircuitBreaker` wraps all VNPAY/MoMo calls. Thresholds: 5 failures in 10-second window → Open; 30s wait → Half-Open probe. When Open, purchase flow returns a user-facing "payment temporarily unavailable" with no charge.
-- *Idempotency Key*: Client generates a UUID per purchase attempt and sends it as `Idempotency-Key` header. Backend stores `(key → result)` in Redis with 24h TTL. Duplicate requests within TTL return the cached result without re-charging.
+- *Bulkhead & Timeouts*: Maximum 20 concurrent payment calls via `@Bulkhead(maxConcurrentCalls=20)`. Excess requests are immediately rejected rather than queueing. Additionally, `@Timeout(duration="3s")` ensures no payment thread hangs for more than 3 seconds, preventing thread pool exhaustion during gateway slowdowns.
+- *Timeout Outcome Handling*: A timed-out gateway call is treated as an unknown outcome, not a failed payment. The order moves to `PENDING_CONFIRMATION`, inventory remains reserved for that order, and webhook/redirect callback/reconciliation determines whether the final state becomes `PAID` or `FAILED`.
+- *DB-Validated Idempotency Key*: Client generates a UUID per purchase attempt and sends it as `Idempotency-Key` header. Backend stores `(key → result)` in Redis with 24h TTL. **Crucially, before returning a cached "success" from Redis, the backend validates that the order record actually exists in PostgreSQL.** If it does not (due to a previous DB glitch), the cache is ignored and an error is thrown.
 
 **Alternatives considered:**
 - *Retry with exponential backoff only*: Does not protect against gateway partial failures where the charge went through but the response was lost.
 - *Saga pattern*: Correct for multi-service distributed transactions but overengineered for a monolith where the payment call is a single outbound HTTP call.
 
-**Rationale:** Idempotency key prevents double-charge even when the client retries aggressively. Circuit Breaker prevents cascade failure where a slow gateway exhausts connection pool threads and brings down the whole API.
+**Rationale:** DB-validated idempotency key prevents false-positives and double-charges when the client retries aggressively. Circuit Breaker + Bulkhead + Timeouts working together prevent cascade failure where a slow gateway exhausts connection pool threads and brings down the whole API during an 80k user rush.
 
 ---
 
@@ -107,17 +108,22 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ---
 
-### D8 — QR E-Ticket: JWT-Signed Payload
+### D8 — QR E-Ticket: Asymmetric JWT-Signed Payload
 
-**Decision:** E-ticket QR code encodes a JWT signed with an HMAC-SHA256 secret. Payload: `{ticket_id, order_id, user_id, concert_id, ticket_type, issued_at}`. Checker app verifies signature offline using the embedded public key bundle.
+**Decision:** E-ticket QR code encodes a JWT signed using an asymmetric key pair (e.g., RS256 or ES256). The backend signs the JWT with a securely held Private Key. Payload: `{ticket_id, order_id, user_id, concert_id, ticket_type, issued_at}`. Checker app mathematically verifies the signature offline using the embedded Public Key.
 
-**Rationale:** JWT signature allows the checker app to validate authenticity without a network call. The `ticket_id` is then used for duplicate-entry detection (both online and in offline sync queue).
+**Rationale:** JWT signature allows the checker app to validate authenticity without a network call. An asymmetric key pair ensures the mobile app cannot forge tickets (unlike symmetric HMAC, where the secret would be dangerously embedded in the app). The `ticket_id` is then used for duplicate-entry detection (both online and in offline sync queue).
 
 ---
 
-### D9 — Offline Check-in: Local SQLite + Sync Queue
+### D9 — Offline Check-in: Local SQLite + Sync Queue + Gate Binding
 
-**Decision:** React Native checker app stores scanned check-ins in local SQLite. On scan: write to local DB first, then attempt sync to backend. If offline: queue the record. On reconnect: flush queue to `POST /checkins/batch`. Backend applies check-ins with idempotent upsert on `ticket_id`; last-write-wins conflict policy with server timestamp authority.
+**Decision:** React Native checker app stores scanned check-ins in local SQLite. On scan: write to local DB first, then attempt sync to backend. If offline: queue the record. On reconnect: flush queue to `POST /checkins/batch` using chunked requests (e.g., 50-100 records per chunk) and exponential backoff on failure to prevent network overwhelming. Backend applies check-ins with idempotent upsert on `ticket_id`; last-write-wins conflict policy with server timestamp authority.
+
+**Enhancements for Offline Security & Reliability:**
+- **Gate Binding:** Specific ticket types or seat blocks are bound to specific physical gates to prevent "Multi-Device Double-Entry" when multiple gates are offline.
+- **Revocation List (Pull Mechanism):** While online, the app periodically pulls a compressed blacklist of refunded/cancelled `ticket_id`s to reject validly-signed but revoked tickets while offline.
+- **Visual Sync Counter:** The staff UI displays the number of `PENDING_SYNC` records clearly so managers can direct staff to better connectivity areas when the queue grows too large.
 
 **Alternatives considered:**
 - *CRDTs*: Correct but significant implementation complexity for a check-in-only use case.
@@ -141,19 +147,19 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ---
 
-### D11 — AI Artist Bio: Claude API with PDF Text Extraction
+### D11 — AI Artist Bio: Gemini API with Simple PDF Text Extraction
 
-**Decision:** Organizer uploads PDF → backend extracts text via Apache PDFBox → sends to Claude API (`claude-sonnet-4-6`) with a structured prompt → stores generated bio in `concerts.artist_bio`. Processing is async (background Spring `@Async` task); UI shows "Generating..." until complete.
+**Decision:** Organizer uploads PDF → backend extracts text via Apache PDFBox → sends to Gemini API (`gemini-3.5-flash`) with a structured prompt → stores generated bio in `concerts.artist_bio`. Processing is async (background Spring `@Async` task); UI shows "Generating..." until complete. **Assumption:** The uploaded PDFs are simple, text-based documents (not scanned images) to ensure straightforward extraction without needing complex OCR.
 
-**Rationale:** PDFBox is Apache-licensed, embeds cleanly into Spring Boot, and handles multi-page press kit PDFs. Async processing avoids blocking the upload endpoint during AI call latency.
+**Rationale:** PDFBox is Apache-licensed and handles basic multi-page press kit PDFs. Assuming simple text format avoids the immense complexity of OCR in a university project. Async processing avoids blocking the upload endpoint during AI call latency.
 
 ---
 
-### D12 — VIP Guest CSV Import: Scheduled Job with Idempotent Upsert
+### D12 — VIP Guest CSV Import: Spring Batch Chunked Import
 
-**Decision:** Spring `@Scheduled` job runs nightly at 02:00 (configurable). Reads CSV from a watched directory (or S3 bucket mount). Parses rows with Jakarta CSV; skips malformed rows with a structured error log. Upserts into `vip_guests` table on `(concert_id, name, phone_normalized)` unique key — duplicates update instead of insert. Job runs in a separate transaction; failures do not affect live traffic.
+**Decision:** A Spring `@Scheduled` job launches a Spring Batch import nightly at 02:00 (configurable) for CSV files in the watched directory. This is supplemented by a "Force Sync Now" button in the admin UI, which launches the same batch job for a selected file. Spring Batch reads files with a chunk-oriented step, validates and transforms rows one at a time, skips malformed rows with structured row-level errors, and commits valid upserts in bounded chunks of 500 records. The supported target size is 50,000 rows per file. Upserts into `vip_guests` use a robust unique key `(concert_id, sponsor_employee_id)` when present, falling back to `(concert_id, email)` for sponsors that do not provide employee IDs.
 
-**Rationale:** No brand sponsor API exists — CSV drop is the only integration point. Idempotent upsert means re-processing the same file is safe. Separate transaction isolation means a bad CSV file cannot corrupt existing guest data.
+**Rationale:** Sponsor guest lists can be large enough that a single in-memory parse plus one large transaction would create avoidable memory pressure and long database transactions. Spring Batch adds setup cost, but its chunk commits, restart metadata, skip policy, and import summaries directly match the requirement to process 50,000-row CSV files without disrupting live ticket purchases.
 
 ---
 
@@ -169,23 +175,7 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 **Decision:** Use Redis Pub/Sub for internal event dispatch (purchase-confirmed → notification workers). Not RabbitMQ/Kafka.
 
-**Rationale:** Redis is already in the stack for cache and rate limiting. Redis Pub/Sub is sufficient for at-most-once notification delivery (losing a push notification is acceptable; losing a payment event is not — payment state is handled synchronously in the transaction). Avoids adding a 4th infrastructure service.
-
-## Risks / Trade-offs
-
-- **Pessimistic locking under extreme load** → PostgreSQL row locks queue up; response time grows linearly with contention. Mitigation: rate limiting upstream bounds the queue depth; connection pool (`HikariCP`) cap prevents thread exhaustion. Accept: for 200 SVIP seats among 80k buyers, the bottleneck is intentional — we serialize access, not parallelize it.
-
-- **Redis single point of failure** → Cache miss degrades to DB load; rate limiting falls back to allow-all. Mitigation: Redis persistence (AOF) enabled; accept degraded performance window during Redis restart rather than blocking all traffic.
-
-- **Offline check-in clock skew** → Mobile device time may differ from server time, affecting timestamp ordering. Mitigation: server timestamp is authoritative for `checked_in_at`; device timestamp is stored separately for audit only.
-
-- **Circuit breaker hides partial payment success** → Gateway charged user but timeout before response → circuit opens → user sees error but was charged. Mitigation: idempotency key ensures retry returns same result; webhook from VNPAY/MoMo reconciles async; order marked `PENDING_CONFIRMATION` until webhook arrives.
-
-- **PDF text extraction quality** → Scanned PDFs or image-only press kits yield no extractable text. Mitigation: validate extracted text length before calling Claude API; surface error to Organizer with "Text extraction failed — please upload a text-based PDF."
-
-- **CSV malformed data** → Sponsor sends inconsistent column names or encoding. Mitigation: flexible header mapping (case-insensitive, trim whitespace); log and skip individual bad rows; alert Organizer via admin dashboard after import.
-
----
+**Rationale:** Redis is already in the stack for cache and rate limiting. Redis Pub/Sub is sufficient for at-most-once notification delivery because payment state is not sourced from notification events; it is persisted on the order from explicit gateway responses and finalized by trusted callbacks or reconciliation when the gateway outcome is unknown. Avoids adding a 4th infrastructure service.
 
 ### D15 — Runtime & Build Stack: Java 25 + Spring Boot 4 + Gradle (Groovy DSL)
 
@@ -202,6 +192,22 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 - Gradle Groovy DSL is familiar, concise, and well-supported by the Spring Boot Gradle plugin.
 
 **Compatibility notes:**
-- Verify all third-party dependencies (Resilience4j, Apache PDFBox, jjwt, Jakarta CSV) against the Spring Boot 4 BOM before locking versions.
+- Verify all third-party dependencies (Resilience4j, Apache PDFBox, jjwt, Spring Batch, CSV parsing support, AI SDK/client) against the Spring Boot 4 BOM before locking versions.
 - Spring Boot 4 requires Java 17 minimum; Java 25 is forward-compatible.
 - Spring Security 7 (bundled with SB4) changes some configuration APIs — security config must use the lambda DSL, not deprecated `WebSecurityConfigurerAdapter`.
+
+---
+
+## Risks / Trade-offs
+
+- **Pessimistic locking under extreme load** → PostgreSQL row locks queue up; response time grows linearly with contention. Mitigation: rate limiting upstream bounds the queue depth; connection pool (`HikariCP`) cap prevents thread exhaustion. Accept: for 200 SVIP seats among 80k buyers, the bottleneck is intentional — we serialize access, not parallelize it.
+
+- **Redis single point of failure** → Cache miss degrades to DB load; rate limiting falls back to allow-all. Mitigation: Redis persistence (AOF) enabled; accept degraded performance window during Redis restart rather than blocking all traffic.
+
+- **Offline check-in clock skew** → Mobile device time may differ from server time, affecting timestamp ordering. Mitigation: server timestamp is authoritative for `checked_in_at`; device timestamp is stored separately for audit only.
+
+- **Circuit breaker hides partial payment success** → Gateway charged user but timeout before response → circuit opens → user sees error but was charged. Mitigation: idempotency key ensures retry returns same result; webhook from VNPAY/MoMo reconciles async; order marked `PENDING_CONFIRMATION` until webhook arrives.
+
+- **PDF text extraction quality** → Scanned PDFs or image-only press kits yield no extractable text. Mitigation: validate extracted text length before calling Claude API; surface error to Organizer with "Text extraction failed — please upload a text-based PDF."
+
+- **CSV malformed data** → Sponsor sends inconsistent column names or encoding. Mitigation: flexible header mapping (case-insensitive, trim whitespace); log and skip individual bad rows; alert Organizer via admin dashboard after import.
