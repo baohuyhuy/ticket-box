@@ -50,7 +50,7 @@ The system SHALL use a circuit breaker to prevent cascading failures when VNPAY 
 
 #### Scenario: Circuit breaker opens after threshold failures
 - **WHEN** 5 or more payment gateway calls fail within a 10-second window
-- **THEN** the circuit breaker transitions to OPEN state and subsequent purchase attempts receive HTTP 503 "Payment temporarily unavailable" without attempting to call the gateway
+- **THEN** the circuit breaker transitions to OPEN state and subsequent purchase attempts receive HTTP 503 "Payment temporarily unavailable" before inventory reservation and without attempting to call the gateway
 
 #### Scenario: Circuit breaker probes gateway after cooldown
 - **WHEN** the circuit breaker has been OPEN for 30 seconds

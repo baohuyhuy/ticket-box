@@ -33,6 +33,8 @@ The system SHALL protect scarce ticket types from flash-sale overload by requiri
 ### Requirement: Per-user ticket purchase limit is enforced atomically
 The system SHALL prevent any user from purchasing or actively reserving more tickets of a given ticket type than the configured per-user limit, even when submitting multiple concurrent requests.
 
+The hard guard SHALL be a PostgreSQL per-user/per-ticket-type counter row, not an aggregate count over orders. During reservation, the system SHALL atomically increment `active_reserved_quantity` only when `paid_quantity + active_reserved_quantity + requested_quantity <= per_user_limit`.
+
 #### Scenario: User within purchase limit
 - **WHEN** a user purchases 1 SVIP ticket (limit is 2) and then attempts to purchase 1 more SVIP ticket
 - **THEN** the second purchase succeeds; total owned SVIP tickets is 2
@@ -45,9 +47,19 @@ The system SHALL prevent any user from purchasing or actively reserving more tic
 - **WHEN** a user submits 3 simultaneous purchase requests for SVIP tickets (limit is 2)
 - **THEN** at most 2 requests succeed; all others are rejected with HTTP 409; total owned never exceeds 2
 
+#### Scenario: Counter row serializes concurrent limit checks
+- **WHEN** multiple purchase transactions for the same user and ticket type attempt to reserve inventory at the same time
+- **THEN** they contend on the same PostgreSQL counter row and only transactions whose conditional counter update succeeds may proceed to inventory reservation
+
 #### Scenario: Pending reservations count temporarily toward limit
 - **WHEN** a user has 2 SVIP tickets in active PENDING_PAYMENT or PENDING_CONFIRMATION orders and the SVIP limit is 2
 - **THEN** another SVIP purchase request is rejected until one pending reservation becomes PAID, FAILED, or EXPIRED
+
+#### Scenario: Reservation state updates per-user counter
+- **WHEN** a reserved order transitions to PAID
+- **THEN** the system idempotently moves the order quantity from active reserved count to paid count for the user and ticket type
+- **WHEN** a reserved order transitions to FAILED or EXPIRED
+- **THEN** the system idempotently removes the order quantity from active reserved count without increasing paid count
 
 ### Requirement: Ticket inventory is reserved atomically
 The system SHALL ensure that concurrent reservations of the same ticket type never result in negative inventory or two users holding the same last ticket.

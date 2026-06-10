@@ -59,6 +59,10 @@ Token Bucket counters SHALL be maintained in Redis using a Lua script to ensure 
 - **WHEN** 100 simultaneous requests arrive for the same IP bucket
 - **THEN** exactly the allowed number pass through (no over-admission due to race conditions) and the remainder receive 429
 
-#### Scenario: Redis unavailable
-- **WHEN** Redis is unreachable and rate limit state cannot be checked
-- **THEN** the system fails open (allows requests through) and logs a warning; availability is prioritized over strict rate enforcement during Redis downtime
+#### Scenario: Redis unavailable for generic rate limiting
+- **WHEN** Redis is unreachable and generic token bucket state cannot be checked
+- **THEN** the system fails open for non-gated requests and logs a warning; availability is prioritized over strict generic rate enforcement during Redis downtime
+
+#### Scenario: Redis unavailable for gated purchase admission
+- **WHEN** Redis is unreachable and admission state for a gated high-demand ticket type cannot be checked
+- **THEN** the system fails closed for that gated purchase path, returns retry guidance, and does not open a database inventory reservation transaction

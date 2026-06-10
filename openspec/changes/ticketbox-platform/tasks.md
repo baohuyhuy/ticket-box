@@ -22,6 +22,7 @@
 - [ ] 2.9 Create migration: `vip_guests` table (`id`, `concert_id`, `name`, `phone_normalized`, `sponsor`, `entered`, `entered_at`)
 - [ ] 2.10 Add indexes: `orders(user_id, concert_id)`, `tickets(qr_token)` unique, `order_items(order_id, ticket_type_id)`, `vip_guests(concert_id, phone_normalized)` unique
 - [ ] 2.11 Create migration: `checkin_conflicts` table (`id`, `ticket_id`, `attempted_by` (checker user_id), `attempted_at`, `device_id`, `winning_checked_in_at`); index on `ticket_id` and `attempted_by`
+- [ ] 2.12 Create migration: `user_ticket_type_counters` table (`user_id`, `ticket_type_id`, `paid_quantity`, `active_reserved_quantity`, `updated_at`); unique constraint on `(user_id, ticket_type_id)`
 
 ## 3. Authentication & RBAC
 
@@ -50,10 +51,10 @@
 
 - [ ] 5.1 Implement `POST /api/tickets/purchase` — authenticated AUDIENCE only; validate sale window, check `Idempotency-Key` header
 - [ ] 5.2 Implement purchase-token validation: require valid short-lived admission token for gated high-demand ticket types before inventory reservation
-- [ ] 5.3 Implement per-user limit gate: Redis `INCRBY` on `limit:{userId}:{concertId}:{ticketTypeId}`; reject if exceeds limit before DB transaction
-- [ ] 5.4 Implement DB-level guard: count PAID orders plus active PENDING_PAYMENT / PENDING_CONFIRMATION reservations for user + ticket type; reject if sum + new quantity exceeds limit inside reservation transaction
-- [ ] 5.5 Implement atomic inventory reservation: conditional PostgreSQL update decrements `ticket_types.remaining_quantity` only when enough inventory remains; create order (status PENDING_PAYMENT) and order items in the same transaction
-- [ ] 5.6 Implement order expiry: scheduled job cancels PENDING_PAYMENT orders older than 15 minutes and releases reserved inventory idempotently
+- [ ] 5.3 Implement per-user limit prefilter: Redis `INCRBY` with TTL on `limit:{userId}:{concertId}:{ticketTypeId}`; compensate the Redis counter when DB reservation fails or a reservation is released; never treat Redis as the hard guard
+- [ ] 5.4 Implement DB-level guard: create the `user_ticket_type_counters` row with zero quantities if missing, then conditionally increment `active_reserved_quantity` only when `paid_quantity + active_reserved_quantity + requested_quantity <= per_user_limit`; reject if the conditional update affects 0 rows
+- [ ] 5.5 Implement atomic inventory reservation: in the same transaction as the counter update, conditionally decrement `ticket_types.remaining_quantity` only when enough inventory remains; create order (status PENDING_PAYMENT) and order items
+- [ ] 5.6 Implement order expiry: scheduled job cancels stale PENDING_PAYMENT and PENDING_CONFIRMATION orders after their configured expiry windows and releases reserved inventory plus `active_reserved_quantity` idempotently
 - [ ] 5.7 Write concurrency integration test: 200 threads simultaneously purchasing the last SVIP ticket — assert exactly 1 succeeds
 - [ ] 5.8 Write per-user limit concurrency test: same user sends 5 concurrent requests for 1 ticket each (limit = 2) — assert at most 2 succeed
 
@@ -62,10 +63,10 @@
 - [ ] 6.1 Implement `PaymentGatewayService` interface with `createPaymentUrl(order)` and `verifyCallback(params)` methods
 - [ ] 6.2 Implement `VNPayGatewayService`: build signed payment URL, verify HMAC-SHA512 callback signature
 - [ ] 6.3 Implement `MoMoGatewayService`: build signed payment URL, verify RSA/HMAC callback signature
-- [ ] 6.4 Wrap all gateway calls with Resilience4j `@CircuitBreaker`: 5 failures / 10s → OPEN; 30s cooldown → HALF-OPEN probe
-- [ ] 6.5 Implement `GET /api/payments/vnpay/callback` and `GET /api/payments/momo/callback` — verify signature, update order status, trigger post-payment flow
+- [ ] 6.4 Wrap all gateway calls with Resilience4j `@CircuitBreaker`: 5 failures / 10s → OPEN; 30s cooldown → HALF-OPEN probe; if the circuit is already OPEN, reject before inventory reservation
+- [ ] 6.5 Implement `GET /api/payments/vnpay/callback` and `GET /api/payments/momo/callback` — verify signature, update order status, update `user_ticket_type_counters` idempotently, trigger post-payment flow
 - [ ] 6.6 Implement idempotency key store: save `(key → orderId, result)` in Redis with 24h TTL; check on every purchase request
-- [ ] 6.7 Implement PENDING_CONFIRMATION flow: on gateway timeout, set order status to PENDING_CONFIRMATION; reconcile when webhook arrives
+- [ ] 6.7 Implement PENDING_CONFIRMATION flow only for post-redirect confirmation uncertainty: after the client has received a gateway payment URL, missing/delayed webhook confirmation keeps `active_reserved_quantity`; payment URL creation timeout before redirect marks the order FAILED and releases counters/reservation
 - [ ] 6.8 Implement `GET /api/orders/{id}` — polling endpoint so frontend can check order status after redirect
 - [ ] 6.9 Write tests: circuit breaker state transitions, idempotency key dedup, timeout-then-webhook reconciliation
 

@@ -72,11 +72,15 @@ If the update affects one row, reservation succeeded. If it affects zero rows, t
 
 ---
 
-### D4 — Per-User Purchase Limit: Redis Atomic Counter + DB Constraint
+### D4 — Per-User Purchase Limit: Redis Gate + PostgreSQL Counter Row
 
-**Decision:** Redis `INCR`/`INCRBY` per `(user_id, concert_id, ticket_type_id)` key acts as the first gate; PostgreSQL acts as the hard guard inside the reservation transaction. `PAID` orders count permanently toward the configured limit, while active `PENDING_PAYMENT` / `PENDING_CONFIRMATION` reservations count temporarily until they are paid, failed, or expired.
+**Decision:** Redis `INCR`/`INCRBY` per `(user_id, concert_id, ticket_type_id)` key acts as the first cheap, TTL-bound gate; PostgreSQL acts as the hard guard through a per-user/per-ticket-type counter row updated conditionally inside the reservation transaction. Redis counters are compensated when the PostgreSQL reservation fails or a reservation is released; they never replace the PostgreSQL counter as the source of truth.
 
-**Rationale:** Redis check rejects excess requests cheaply before they reach the DB transaction. PostgreSQL is the source of truth and prevents any bypass via race conditions. Counting active reservations temporarily prevents a user from bypassing limits by opening many unpaid orders during a flash sale. Two-layer defense handles the "many concurrent requests from same user" scenario explicitly called out in the project requirements.
+The PostgreSQL table stores at least `(user_id, ticket_type_id, paid_quantity, active_reserved_quantity)` with a unique key on `(user_id, ticket_type_id)`. The reservation transaction creates the counter row with zero quantities when it does not already exist, then increments `active_reserved_quantity` only when `paid_quantity + active_reserved_quantity + :quantity <= per_user_limit`; if that conditional update affects zero rows, the purchase is rejected. On payment success, the same counter row moves quantity from `active_reserved_quantity` to `paid_quantity`. On payment failure or expiry, it decrements `active_reserved_quantity` idempotently.
+
+`PAID` orders count permanently toward the configured limit, while active `PENDING_PAYMENT` / `PENDING_CONFIRMATION` reservations count temporarily until they are paid, failed, or expired.
+
+**Rationale:** Redis check rejects excess requests cheaply before they reach the DB transaction, while its TTL bounds stale prefilter state after crashes or retries. PostgreSQL is the source of truth and prevents any bypass via race conditions because concurrent requests for the same `(user_id, ticket_type_id)` serialize on the same counter row. Counting active reservations temporarily prevents a user from bypassing limits by opening many unpaid orders during a flash sale. Two-layer defense handles the "many concurrent requests from same user" scenario explicitly called out in the project requirements.
 
 ---
 
@@ -193,7 +197,7 @@ For high-demand ticket types, D3 admission control is applied in addition to gen
 
 - **Offline check-in clock skew** → Mobile device time may differ from server time, affecting timestamp ordering. Mitigation: server timestamp is authoritative for `checked_in_at`; device timestamp is stored separately for audit only.
 
-- **Circuit breaker hides partial payment success** → Gateway charged user but timeout before response → circuit opens → user sees error but was charged. Mitigation: idempotency key ensures retry returns same result; webhook from VNPAY/MoMo reconciles async; order marked `PENDING_CONFIRMATION` until webhook arrives.
+- **Payment confirmation uncertainty** → User was redirected to the gateway and may have paid, but the webhook or redirect callback is delayed or lost. Mitigation: idempotency key ensures retry returns the same order; webhook from VNPAY/MoMo reconciles async; order remains `PENDING_CONFIRMATION` until webhook success/failure or expiry. If payment URL creation times out before the user is redirected, the order is marked `FAILED` and the reservation is released instead.
 
 - **PDF text extraction quality** → Scanned PDFs or image-only press kits yield no extractable text. Mitigation: validate extracted text length before calling Claude API; surface error to Organizer with "Text extraction failed — please upload a text-based PDF."
 
