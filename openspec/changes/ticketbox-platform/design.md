@@ -47,30 +47,48 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ---
 
-### D3 — Ticket Inventory Contention: Pessimistic Locking via `SELECT FOR UPDATE`
+### D3 — Ticket Inventory Contention: Admission-Controlled Atomic Reservation
 
-**Decision:** When a purchase is initiated, acquire a row-level lock on the `ticket_type` row with `SELECT FOR UPDATE`, check remaining quantity, decrement, and create the order — all in one database transaction.
+**Decision:** During sale-open spikes, buyers must first pass Redis-backed admission control before entering the purchase transaction. Admitted buyers receive a short-lived purchase token for a specific `(user_id, concert_id, ticket_type_id, quantity)`. The purchase API then performs a short PostgreSQL transaction that atomically reserves inventory and creates a `PENDING_PAYMENT` order. Payment gateway calls happen only after this transaction commits.
+
+The inventory reservation SHOULD use a conditional PostgreSQL update rather than a long read-check-write transaction:
+
+```sql
+UPDATE ticket_type
+SET remaining_quantity = remaining_quantity - :quantity
+WHERE id = :ticketTypeId
+  AND remaining_quantity >= :quantity;
+```
+
+If the update affects one row, reservation succeeded. If it affects zero rows, the ticket type is sold out or has insufficient inventory. The same transaction enforces the per-user limit and creates order/order-item records.
 
 **Alternatives considered:**
 - *Optimistic locking (version column)*: Lower contention in low-traffic scenarios, but at 80k concurrent users optimistic retry storms degrade throughput and UX.
 - *Redis atomic decrement (DECR)*: Fast but requires a two-phase commit pattern to keep Redis and PostgreSQL consistent — adds complexity and failure modes.
-- *Queue-based reservation*: Fair but adds latency and requires a reservation expiry job.
+- *Plain `SELECT FOR UPDATE` only*: Simple and correct, but exposes the hottest inventory row directly to 80k-user flash-sale traffic. Losing requests can wait on database locks only to learn that inventory is sold out.
+- *Full queue-based reservation*: Fair and smooths traffic well, but adds asynchronous purchase UX, polling/SSE state, worker recovery, and more operational complexity than needed for this project.
 
-**Rationale:** Pessimistic locking is simple, correct by construction, and avoids distributed coordination. PostgreSQL row-level locks do not block readers (SELECT without FOR UPDATE). Combined with connection pool limits and rate limiting upstream, the lock hold time is bounded.
+**Rationale:** PostgreSQL remains the source of truth for inventory correctness, while Redis controls how many buyers reach the hot inventory row. This separates correctness from traffic shaping: PostgreSQL prevents oversell; admission control prevents connection-pool pressure, long lock queues, and retry storms. The inventory transaction is bounded to local database work only. Payment is handled later through the D6 state machine (`PENDING_PAYMENT`, `PAID`, `FAILED`, `PENDING_CONFIRMATION`, `EXPIRED`), and expired/failed payments release reservations idempotently.
 
 ---
 
-### D4 — Per-User Purchase Limit: Redis Atomic Counter + DB Constraint
+### D4 — Per-User Purchase Limit: Redis Gate + PostgreSQL Counter Row
 
-**Decision:** Redis `INCR`/`INCRBY` per `(user_id, concert_id, ticket_type_id)` key acts as the first gate; a unique-count constraint in PostgreSQL (`order_items` filtered by paid status) acts as the hard guard.
+**Decision:** Redis `INCR`/`INCRBY` per `(user_id, concert_id, ticket_type_id)` key acts as the first cheap, TTL-bound gate; PostgreSQL acts as the hard guard through a per-user/per-ticket-type counter row updated conditionally inside the reservation transaction. Redis counters are compensated when the PostgreSQL reservation fails or a reservation is released; they never replace the PostgreSQL counter as the source of truth.
 
-**Rationale:** Redis check rejects excess requests cheaply before they reach the DB transaction. PostgreSQL constraint is the source of truth and prevents any bypass via race conditions. Two-layer defense handles the "many concurrent requests from same user" scenario explicitly called out in the project requirements.
+The PostgreSQL table stores at least `(user_id, ticket_type_id, paid_quantity, active_reserved_quantity)` with a unique key on `(user_id, ticket_type_id)`. The reservation transaction creates the counter row with zero quantities when it does not already exist, then increments `active_reserved_quantity` only when `paid_quantity + active_reserved_quantity + :quantity <= per_user_limit`; if that conditional update affects zero rows, the purchase is rejected. On payment success, the same counter row moves quantity from `active_reserved_quantity` to `paid_quantity`. On payment failure or expiry, it decrements `active_reserved_quantity` idempotently.
+
+`PAID` orders count permanently toward the configured limit, while active `PENDING_PAYMENT` / `PENDING_CONFIRMATION` reservations count temporarily until they are paid, failed, or expired.
+
+**Rationale:** Redis check rejects excess requests cheaply before they reach the DB transaction, while its TTL bounds stale prefilter state after crashes or retries. PostgreSQL is the source of truth and prevents any bypass via race conditions because concurrent requests for the same `(user_id, ticket_type_id)` serialize on the same counter row. Counting active reservations temporarily prevents a user from bypassing limits by opening many unpaid orders during a flash sale. Two-layer defense handles the "many concurrent requests from same user" scenario explicitly called out in the project requirements.
 
 ---
 
 ### D5 — Rate Limiting: Token Bucket in Redis (Lua Script)
 
 **Decision:** Each API endpoint (especially `POST /tickets/purchase`) has a Token Bucket enforced by a Lua script executed atomically in Redis. Buckets are keyed by IP and by authenticated `user_id`. Exceeded requests receive `429 Too Many Requests` with `Retry-After`.
+
+For high-demand ticket types, D3 admission control is applied in addition to generic rate limiting. Rate limiting blocks abusive request volume; admission control limits how many legitimate buyers enter the scarce-ticket reservation transaction.
 
 **Alternatives considered:**
 - *Fixed Window*: Simple but bursty at window boundary — a user can double the allowed rate by timing requests across the window edge.
@@ -134,10 +152,10 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 **Decision:**
 - Concert list: TTL 5 minutes. Invalidated on any concert create/update/cancel.
 - Concert detail (incl. ticket type info): TTL 60 seconds. Invalidated on concert update.
-- Ticket availability count: TTL 10 seconds + active invalidation after each successful purchase.
+- Ticket availability count: TTL 10 seconds + active invalidation after each inventory reservation and reservation release.
 - No caching on purchase/checkout endpoints.
 
-**Rationale:** Concert metadata changes rarely; 5-min stale list is acceptable. Ticket counts must be near-real-time (10s TTL) so buyers see accurate availability. Active invalidation on purchase ensures counts drop promptly rather than waiting out the TTL.
+**Rationale:** Concert metadata changes rarely; 5-min stale list is acceptable. Ticket counts must be near-real-time (10s TTL) so buyers see accurate availability. Active invalidation on reservation and release ensures counts change promptly rather than waiting out the TTL.
 
 ---
 
@@ -173,13 +191,13 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ## Risks / Trade-offs
 
-- **Pessimistic locking under extreme load** → PostgreSQL row locks queue up; response time grows linearly with contention. Mitigation: rate limiting upstream bounds the queue depth; connection pool (`HikariCP`) cap prevents thread exhaustion. Accept: for 200 SVIP seats among 80k buyers, the bottleneck is intentional — we serialize access, not parallelize it.
+- **Inventory hot-row contention under extreme load** → 80k buyers can still concentrate on one scarce ticket type (e.g., 200 SVIP seats). Mitigation: Redis admission control limits how many buyers enter the purchase transaction; PostgreSQL performs only a short atomic reservation transaction; payment calls are outside the inventory transaction. Accept: inventory remains serialized at the source of truth, but excess buyers wait or fail before consuming database connections.
 
-- **Redis single point of failure** → Cache miss degrades to DB load; rate limiting falls back to allow-all. Mitigation: Redis persistence (AOF) enabled; accept degraded performance window during Redis restart rather than blocking all traffic.
+- **Redis single point of failure** → Cache miss degrades to DB load; generic rate limiting falls back to allow-all; gated purchase admission fails closed for scarce ticket types to protect inventory transactions. Mitigation: Redis persistence (AOF) enabled; accept degraded browsing performance during Redis restart, but do not allow uncontrolled flash-sale purchase traffic.
 
 - **Offline check-in clock skew** → Mobile device time may differ from server time, affecting timestamp ordering. Mitigation: server timestamp is authoritative for `checked_in_at`; device timestamp is stored separately for audit only.
 
-- **Circuit breaker hides partial payment success** → Gateway charged user but timeout before response → circuit opens → user sees error but was charged. Mitigation: idempotency key ensures retry returns same result; webhook from VNPAY/MoMo reconciles async; order marked `PENDING_CONFIRMATION` until webhook arrives.
+- **Payment confirmation uncertainty** → User was redirected to the gateway and may have paid, but the webhook or redirect callback is delayed or lost. Mitigation: idempotency key ensures retry returns the same order; webhook from VNPAY/MoMo reconciles async; order remains `PENDING_CONFIRMATION` until webhook success/failure or expiry. If payment URL creation times out before the user is redirected, the order is marked `FAILED` and the reservation is released instead.
 
 - **PDF text extraction quality** → Scanned PDFs or image-only press kits yield no extractable text. Mitigation: validate extracted text length before calling Claude API; surface error to Organizer with "Text extraction failed — please upload a text-based PDF."
 

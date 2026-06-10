@@ -5,18 +5,22 @@ The system SHALL support initiating a payment session through either VNPAY or Mo
 
 #### Scenario: VNPAY payment session created
 - **WHEN** a user selects VNPAY and submits a purchase request
-- **THEN** the system creates a pending order, calls the VNPAY API to create a payment URL, and returns the redirect URL to the client within 2 seconds
+- **THEN** the system first completes the local inventory reservation transaction, creates a PENDING_PAYMENT order, calls the VNPAY API after the transaction commits, and returns the redirect URL to the client within 2 seconds
 
 #### Scenario: MoMo payment session created
 - **WHEN** a user selects MoMo and submits a purchase request
-- **THEN** the system creates a pending order, calls the MoMo API to create a payment URL, and returns the redirect URL to the client within 2 seconds
+- **THEN** the system first completes the local inventory reservation transaction, creates a PENDING_PAYMENT order, calls the MoMo API after the transaction commits, and returns the redirect URL to the client within 2 seconds
+
+#### Scenario: Payment gateway call is outside inventory transaction
+- **WHEN** the system creates a payment session for a reserved order
+- **THEN** no database transaction holding ticket inventory locks remains open while calling VNPAY or MoMo
 
 ### Requirement: Payment result is confirmed via gateway callback
 The system SHALL process the payment gateway's callback (webhook or redirect) to confirm or reject the payment and update the order accordingly.
 
 #### Scenario: Successful payment callback
 - **WHEN** the payment gateway sends a successful payment notification
-- **THEN** the system verifies the gateway signature, marks the order as PAID, and triggers e-ticket generation and notification — inventory was already decremented at order creation and requires no further change
+- **THEN** the system verifies the gateway signature, marks the order as PAID, and triggers e-ticket generation and notification; inventory was already reserved during order creation and requires no further change
 
 #### Scenario: Failed payment callback
 - **WHEN** the payment gateway sends a failed or cancelled payment notification
@@ -46,7 +50,7 @@ The system SHALL use a circuit breaker to prevent cascading failures when VNPAY 
 
 #### Scenario: Circuit breaker opens after threshold failures
 - **WHEN** 5 or more payment gateway calls fail within a 10-second window
-- **THEN** the circuit breaker transitions to OPEN state and subsequent purchase attempts receive HTTP 503 "Payment temporarily unavailable" without attempting to call the gateway
+- **THEN** the circuit breaker transitions to OPEN state and subsequent purchase attempts receive HTTP 503 "Payment temporarily unavailable" before inventory reservation and without attempting to call the gateway
 
 #### Scenario: Circuit breaker probes gateway after cooldown
 - **WHEN** the circuit breaker has been OPEN for 30 seconds
@@ -61,7 +65,7 @@ The system SHALL distinguish between two distinct timeout scenarios: failure bef
 
 #### Scenario: Payment URL creation times out (user has not yet paid)
 - **WHEN** the backend call to the gateway to create a payment session does not respond within the configured timeout (10 seconds)
-- **THEN** the system marks the order as FAILED, restores inventory (remaining += quantity), and returns HTTP 503 to the client — the client never received a payment URL so the user was never redirected and has definitely not been charged; they must start a new purchase attempt
+- **THEN** the system marks the order as FAILED, releases the inventory reservation, and returns HTTP 503 to the client; the client never received a payment URL so the user was never redirected and has definitely not been charged; they must start a new purchase attempt
 
 #### Scenario: Webhook delivery times out (user may have already paid)
 - **WHEN** the user was successfully redirected to the gateway, completed payment on the gateway's page, but the gateway's webhook notification does not reach the backend within the expected window
@@ -69,12 +73,12 @@ The system SHALL distinguish between two distinct timeout scenarios: failure bef
 
 #### Scenario: Order reconciled via webhook after delivery timeout — payment succeeded
 - **WHEN** the payment gateway sends a delayed webhook confirming successful payment for a PENDING_CONFIRMATION order
-- **THEN** the system verifies the signature, marks the order as PAID, and triggers e-ticket generation and notification — inventory remains decremented (correct), no duplicate charge occurs
+- **THEN** the system verifies the signature, marks the order as PAID, and triggers e-ticket generation and notification; inventory remains reserved for the paid order and no duplicate charge occurs
 
 #### Scenario: Order reconciled via webhook after delivery timeout — payment failed
 - **WHEN** the payment gateway sends a delayed webhook confirming payment failure for a PENDING_CONFIRMATION order
-- **THEN** the system marks the order as FAILED and restores inventory (remaining += quantity) so the seats become available again
+- **THEN** the system marks the order as FAILED and releases the inventory reservation so the seats become available again
 
 #### Scenario: No webhook received within expiry window
 - **WHEN** an order remains in PENDING_CONFIRMATION status for more than 15 minutes with no webhook received
-- **THEN** the background expiry job marks the order as EXPIRED and restores inventory — the user must contact support or start a new purchase attempt
+- **THEN** the background expiry job marks the order as EXPIRED and releases the inventory reservation; the user must contact support or start a new purchase attempt

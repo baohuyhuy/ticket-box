@@ -22,6 +22,7 @@
 - [ ] 2.9 Create migration: `vip_guests` table (`id`, `concert_id`, `name`, `phone_normalized`, `sponsor`, `entered`, `entered_at`)
 - [ ] 2.10 Add indexes: `orders(user_id, concert_id)`, `tickets(qr_token)` unique, `order_items(order_id, ticket_type_id)`, `vip_guests(concert_id, phone_normalized)` unique
 - [ ] 2.11 Create migration: `checkin_conflicts` table (`id`, `ticket_id`, `attempted_by` (checker user_id), `attempted_at`, `device_id`, `winning_checked_in_at`); index on `ticket_id` and `attempted_by`
+- [ ] 2.12 Create migration: `user_ticket_type_counters` table (`user_id`, `ticket_type_id`, `paid_quantity`, `active_reserved_quantity`, `updated_at`); unique constraint on `(user_id, ticket_type_id)`
 
 ## 3. Authentication & RBAC
 
@@ -49,11 +50,11 @@
 ## 5. Ticket Purchase & Inventory
 
 - [ ] 5.1 Implement `POST /api/tickets/purchase` — authenticated AUDIENCE only; validate sale window, check `Idempotency-Key` header
-- [ ] 5.2 Implement pessimistic lock: `SELECT ... FOR UPDATE` on `ticket_types.remaining_quantity` within purchase transaction
-- [ ] 5.3 Implement per-user limit gate: Redis `INCRBY` on `limit:{userId}:{concertId}:{ticketTypeId}`; reject if exceeds limit before DB transaction
-- [ ] 5.4 Implement DB-level guard: count paid `order_items` for user + ticket type; reject if sum + new quantity exceeds limit (hard guard inside transaction)
-- [ ] 5.5 On successful inventory decrement: create order (status PENDING_PAYMENT), create order items, return `{orderId, paymentUrl}`
-- [ ] 5.6 Implement order expiry: scheduled job cancels PENDING_PAYMENT orders older than 15 minutes and restores inventory
+- [ ] 5.2 Implement purchase-token validation: require valid short-lived admission token for gated high-demand ticket types before inventory reservation
+- [ ] 5.3 Implement per-user limit prefilter: Redis `INCRBY` with TTL on `limit:{userId}:{concertId}:{ticketTypeId}`; compensate the Redis counter when DB reservation fails or a reservation is released; never treat Redis as the hard guard
+- [ ] 5.4 Implement DB-level guard: create the `user_ticket_type_counters` row with zero quantities if missing, then conditionally increment `active_reserved_quantity` only when `paid_quantity + active_reserved_quantity + requested_quantity <= per_user_limit`; reject if the conditional update affects 0 rows
+- [ ] 5.5 Implement atomic inventory reservation: in the same transaction as the counter update, conditionally decrement `ticket_types.remaining_quantity` only when enough inventory remains; create order (status PENDING_PAYMENT) and order items
+- [ ] 5.6 Implement order expiry: scheduled job cancels stale PENDING_PAYMENT and PENDING_CONFIRMATION orders after their configured expiry windows and releases reserved inventory plus `active_reserved_quantity` idempotently
 - [ ] 5.7 Write concurrency integration test: 200 threads simultaneously purchasing the last SVIP ticket — assert exactly 1 succeeds
 - [ ] 5.8 Write per-user limit concurrency test: same user sends 5 concurrent requests for 1 ticket each (limit = 2) — assert at most 2 succeed
 
@@ -62,10 +63,10 @@
 - [ ] 6.1 Implement `PaymentGatewayService` interface with `createPaymentUrl(order)` and `verifyCallback(params)` methods
 - [ ] 6.2 Implement `VNPayGatewayService`: build signed payment URL, verify HMAC-SHA512 callback signature
 - [ ] 6.3 Implement `MoMoGatewayService`: build signed payment URL, verify RSA/HMAC callback signature
-- [ ] 6.4 Wrap all gateway calls with Resilience4j `@CircuitBreaker`: 5 failures / 10s → OPEN; 30s cooldown → HALF-OPEN probe
-- [ ] 6.5 Implement `GET /api/payments/vnpay/callback` and `GET /api/payments/momo/callback` — verify signature, update order status, trigger post-payment flow
+- [ ] 6.4 Wrap all gateway calls with Resilience4j `@CircuitBreaker`: 5 failures / 10s → OPEN; 30s cooldown → HALF-OPEN probe; if the circuit is already OPEN, reject before inventory reservation
+- [ ] 6.5 Implement `GET /api/payments/vnpay/callback` and `GET /api/payments/momo/callback` — verify signature, update order status, update `user_ticket_type_counters` idempotently, trigger post-payment flow
 - [ ] 6.6 Implement idempotency key store: save `(key → orderId, result)` in Redis with 24h TTL; check on every purchase request
-- [ ] 6.7 Implement PENDING_CONFIRMATION flow: on gateway timeout, set order status to PENDING_CONFIRMATION; reconcile when webhook arrives
+- [ ] 6.7 Implement PENDING_CONFIRMATION flow only for post-redirect confirmation uncertainty: after the client has received a gateway payment URL, missing/delayed webhook confirmation keeps `active_reserved_quantity`; payment URL creation timeout before redirect marks the order FAILED and releases counters/reservation
 - [ ] 6.8 Implement `GET /api/orders/{id}` — polling endpoint so frontend can check order status after redirect
 - [ ] 6.9 Write tests: circuit breaker state transitions, idempotency key dedup, timeout-then-webhook reconciliation
 
@@ -108,15 +109,17 @@
 - [ ] 10.2 Implement `RateLimitFilter` (Spring `OncePerRequestFilter`): extract IP and userId; run Lua script; return 429 with `Retry-After` header on exhaustion
 - [ ] 10.3 Configure per-endpoint buckets: purchase endpoint (5 req / 10s burst), read endpoints (60 req / min), default (30 req / 10s)
 - [ ] 10.4 Implement dual-key limiting: check both IP bucket and userId bucket (if authenticated); reject if either is exhausted
-- [ ] 10.5 Implement fail-open: if Redis is unreachable during rate limit check, allow request and log warning
-- [ ] 10.6 Write test: 100 concurrent requests from same IP — assert exactly the allowed burst count succeeds, rest receive 429
+- [ ] 10.5 Implement Redis-backed purchase admission gate: issue short-lived purchase tokens for specific `(userId, concertId, ticketTypeId, quantity)` and cap concurrent admitted buyers per high-demand ticket type
+- [ ] 10.6 Implement fail-open for generic rate limiting: if Redis is unreachable during rate limit check, allow request and log warning; for purchase admission, fail closed for gated ticket types and return retry guidance
+- [ ] 10.7 Write test: 100 concurrent requests from same IP — assert exactly the allowed burst count succeeds, rest receive 429
+- [ ] 10.8 Write test: excess buyers for gated SVIP receive wait/retry response and do not enter purchase transaction
 
 ## 11. Caching
 
 - [ ] 11.1 Implement `ConcertCacheService`: cache-aside for concert listing (key: `concerts:list:page:{n}`, TTL 5 min) and detail (key: `concerts:detail:{id}`, TTL 60s)
 - [ ] 11.2 Implement active cache invalidation: on create/update/cancel concert, delete `concerts:list:*` keys and `concerts:detail:{id}`
-- [ ] 11.3 Implement ticket availability cache: key `tickets:available:{ticketTypeId}`, TTL 10s; read-through on miss; delete on confirmed purchase
-- [ ] 11.4 Ensure purchase endpoint never reads from cache: inventory check always queries PostgreSQL with `SELECT FOR UPDATE`
+- [ ] 11.3 Implement ticket availability cache: key `tickets:available:{ticketTypeId}`, TTL 10s; read-through on miss; delete on reservation and reservation release
+- [ ] 11.4 Ensure purchase endpoint never reads from cache: inventory enforcement always uses the live PostgreSQL reservation transaction
 - [ ] 11.5 Write test: verify cache hit returns same data; verify cache is invalidated within TTL after concert update
 
 ## 12. AI Artist Bio

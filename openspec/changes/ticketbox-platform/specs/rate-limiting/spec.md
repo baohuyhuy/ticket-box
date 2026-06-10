@@ -37,6 +37,21 @@ The ticket purchase endpoint SHALL have a significantly lower rate limit than re
 - **WHEN** a single IP sends up to 60 requests per minute to the concert listing endpoint
 - **THEN** all requests are served (cache hits expected to handle most load)
 
+### Requirement: Scarce ticket purchase uses admission control
+For high-demand ticket types, the system SHALL limit how many authenticated buyers are allowed to enter the inventory reservation transaction at one time.
+
+#### Scenario: Buyer receives purchase admission token
+- **WHEN** an authenticated buyer is admitted for a specific concert, ticket type, and quantity
+- **THEN** the system returns a short-lived purchase token that must be presented to the purchase endpoint
+
+#### Scenario: Excess buyers wait before database reservation
+- **WHEN** more buyers request admission than the configured sale gate allows
+- **THEN** the system returns a wait/retry response and does not call the purchase handler or open a database transaction
+
+#### Scenario: Admission control is independent from generic rate limiting
+- **WHEN** a buyer is within IP and user rate limits but the ticket type admission gate is full
+- **THEN** the system still delays or rejects the purchase attempt before inventory reservation
+
 ### Requirement: Rate limit state is stored atomically in Redis
 Token Bucket counters SHALL be maintained in Redis using a Lua script to ensure atomicity of check-and-consume operations.
 
@@ -44,6 +59,10 @@ Token Bucket counters SHALL be maintained in Redis using a Lua script to ensure 
 - **WHEN** 100 simultaneous requests arrive for the same IP bucket
 - **THEN** exactly the allowed number pass through (no over-admission due to race conditions) and the remainder receive 429
 
-#### Scenario: Redis unavailable
-- **WHEN** Redis is unreachable and rate limit state cannot be checked
-- **THEN** the system fails open (allows requests through) and logs a warning; availability is prioritized over strict rate enforcement during Redis downtime
+#### Scenario: Redis unavailable for generic rate limiting
+- **WHEN** Redis is unreachable and generic token bucket state cannot be checked
+- **THEN** the system fails open for non-gated requests and logs a warning; availability is prioritized over strict generic rate enforcement during Redis downtime
+
+#### Scenario: Redis unavailable for gated purchase admission
+- **WHEN** Redis is unreachable and admission state for a gated high-demand ticket type cannot be checked
+- **THEN** the system fails closed for that gated purchase path, returns retry guidance, and does not open a database inventory reservation transaction
