@@ -155,11 +155,11 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 ---
 
-### D12 — VIP Guest CSV Import: Scheduled Sync with Simple SaveAll
+### D12 — VIP Guest CSV Import: Spring Batch Chunked Import
 
-**Decision:** A Spring `@Scheduled` job runs nightly at 02:00 (configurable) to process CSV files from a watched directory. This is supplemented by a "Force Sync Now" button in the admin UI. Parsing uses Jakarta CSV to skip malformed rows. Processing is simplified: files are hard-capped at 1,000 rows and parsed sequentially in memory, then saved using standard Spring Data `saveAll()` within a single transaction. Upserts into `vip_guests` table use a robust unique key `(concert_id, sponsor_employee_id)` or `(concert_id, email)` to prevent duplicates.
+**Decision:** A Spring `@Scheduled` job launches a Spring Batch import nightly at 02:00 (configurable) for CSV files in the watched directory. This is supplemented by a "Force Sync Now" button in the admin UI, which launches the same batch job for a selected file. Spring Batch reads files with a chunk-oriented step, validates and transforms rows one at a time, skips malformed rows with structured row-level errors, and commits valid upserts in bounded chunks of 500 records. The supported target size is 50,000 rows per file. Upserts into `vip_guests` use a robust unique key `(concert_id, sponsor_employee_id)` when present, falling back to `(concert_id, email)` for sponsors that do not provide employee IDs.
 
-**Rationale:** A nightly cron job is acceptable, and capping the file size to 1,000 rows allows for simple `saveAll()` logic. This avoids the heavy boilerplate and complexity of Spring Batch, making it perfectly suited for a university project while still keeping the robust ID logic.
+**Rationale:** Sponsor guest lists can be large enough that a single in-memory parse plus one large transaction would create avoidable memory pressure and long database transactions. Spring Batch adds setup cost, but its chunk commits, restart metadata, skip policy, and import summaries directly match the requirement to process 50,000-row CSV files without disrupting live ticket purchases.
 
 ---
 
@@ -192,7 +192,7 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 - Gradle Groovy DSL is familiar, concise, and well-supported by the Spring Boot Gradle plugin.
 
 **Compatibility notes:**
-- Verify all third-party dependencies (Resilience4j, Apache PDFBox, jjwt, Jakarta CSV) against the Spring Boot 4 BOM before locking versions.
+- Verify all third-party dependencies (Resilience4j, Apache PDFBox, jjwt, Spring Batch, CSV parsing support, AI SDK/client) against the Spring Boot 4 BOM before locking versions.
 - Spring Boot 4 requires Java 17 minimum; Java 25 is forward-compatible.
 - Spring Security 7 (bundled with SB4) changes some configuration APIs — security config must use the lambda DSL, not deprecated `WebSecurityConfigurerAdapter`.
 
