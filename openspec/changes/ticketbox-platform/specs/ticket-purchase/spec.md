@@ -5,7 +5,7 @@ An authenticated AUDIENCE user SHALL be able to select a ticket type and quantit
 
 #### Scenario: Successful purchase end-to-end
 - **WHEN** an authenticated user selects 2 CAT1 tickets, completes payment via VNPAY, and the gateway confirms payment
-- **THEN** the system decrements ticket inventory by 2, creates an order with status PAID, and issues 2 QR e-tickets to the user
+- **THEN** the system reserves ticket inventory by 2, creates an order that transitions from PENDING_PAYMENT to PAID, and issues 2 QR e-tickets to the user
 
 #### Scenario: Purchase attempt before sale opens
 - **WHEN** a user attempts to purchase tickets before the ticket type's sale open datetime
@@ -15,8 +15,23 @@ An authenticated AUDIENCE user SHALL be able to select a ticket type and quantit
 - **WHEN** a user attempts to purchase tickets for a ticket type with zero remaining inventory
 - **THEN** the system returns HTTP 409 with message "Tickets sold out" without initiating a payment session
 
+### Requirement: Purchase requests require admission during sale-open spikes
+The system SHALL protect scarce ticket types from flash-sale overload by requiring admitted buyers to present a short-lived purchase token before executing the inventory reservation transaction.
+
+#### Scenario: Buyer admitted to purchase
+- **WHEN** a buyer passes Redis-backed admission control for a specific ticket type and quantity
+- **THEN** the system issues a short-lived purchase token bound to the user, concert, ticket type, quantity, and expiry time
+
+#### Scenario: Purchase request without valid admission token during active sale gate
+- **WHEN** a buyer submits a purchase request for a gated ticket type without a valid purchase token
+- **THEN** the system rejects the request before database inventory reservation and returns HTTP 429 or HTTP 403 with a retry/wait instruction
+
+#### Scenario: Admission stops after ticket type sells out
+- **WHEN** the system determines that a ticket type is sold out or no longer has enough reservable inventory
+- **THEN** the system stops issuing new purchase tokens for that ticket type and returns sold-out feedback without sending buyers into the purchase transaction
+
 ### Requirement: Per-user ticket purchase limit is enforced atomically
-The system SHALL prevent any user from purchasing more tickets of a given ticket type than the configured per-user limit, even when submitting multiple concurrent requests.
+The system SHALL prevent any user from purchasing or actively reserving more tickets of a given ticket type than the configured per-user limit, even when submitting multiple concurrent requests.
 
 #### Scenario: User within purchase limit
 - **WHEN** a user purchases 1 SVIP ticket (limit is 2) and then attempts to purchase 1 more SVIP ticket
@@ -30,12 +45,25 @@ The system SHALL prevent any user from purchasing more tickets of a given ticket
 - **WHEN** a user submits 3 simultaneous purchase requests for SVIP tickets (limit is 2)
 - **THEN** at most 2 requests succeed; all others are rejected with HTTP 409; total owned never exceeds 2
 
-### Requirement: Ticket inventory is decremented atomically
-The system SHALL ensure that concurrent purchases of the same ticket type never result in negative inventory or two users holding the same last ticket.
+#### Scenario: Pending reservations count temporarily toward limit
+- **WHEN** a user has 2 SVIP tickets in active PENDING_PAYMENT or PENDING_CONFIRMATION orders and the SVIP limit is 2
+- **THEN** another SVIP purchase request is rejected until one pending reservation becomes PAID, FAILED, or EXPIRED
+
+### Requirement: Ticket inventory is reserved atomically
+The system SHALL ensure that concurrent reservations of the same ticket type never result in negative inventory or two users holding the same last ticket.
 
 #### Scenario: Last ticket purchased by one buyer
 - **WHEN** two users simultaneously attempt to purchase the last remaining SVIP ticket
-- **THEN** exactly one purchase succeeds and the other receives HTTP 409 "Tickets sold out"
+- **THEN** exactly one inventory reservation succeeds and the other receives HTTP 409 "Tickets sold out"
+
+#### Scenario: Reservation transaction is bounded to database work
+- **WHEN** a buyer submits a valid purchase request
+- **THEN** the system atomically reserves inventory, enforces the per-user limit, and creates a PENDING_PAYMENT order in one PostgreSQL transaction
+- **AND** the system does not call VNPAY, MoMo, email, notification, or any other external service while the inventory transaction is open
+
+#### Scenario: Failed or expired payment releases reservation
+- **WHEN** a PENDING_PAYMENT order fails payment or expires before payment confirmation
+- **THEN** the system idempotently releases the reserved inventory and marks the order FAILED or EXPIRED
 
 ### Requirement: User receives QR e-ticket after successful payment
 After a payment is confirmed, the system SHALL generate a unique, cryptographically-signed QR code for each purchased ticket and deliver it to the buyer.

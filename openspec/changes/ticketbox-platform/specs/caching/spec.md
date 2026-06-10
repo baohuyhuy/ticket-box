@@ -31,10 +31,14 @@ The system SHALL cache individual concert detail responses (including ticket typ
 - **THEN** the system immediately invalidates that concert's detail cache key
 
 ### Requirement: Ticket availability count is cached with short TTL and active invalidation
-The system SHALL cache remaining ticket counts per ticket type with a 10-second TTL and actively invalidate after each confirmed purchase.
+The system SHALL cache remaining ticket counts per ticket type with a 10-second TTL and actively invalidate after each inventory reservation or reservation release.
 
-#### Scenario: Ticket count cache active invalidation after purchase
-- **WHEN** a ticket purchase is confirmed and inventory is decremented
+#### Scenario: Ticket count cache active invalidation after reservation
+- **WHEN** a purchase request reserves inventory for a ticket type
+- **THEN** the system deletes the ticket availability cache key for that ticket type, so the next read fetches the updated count from PostgreSQL
+
+#### Scenario: Ticket count cache active invalidation after reservation release
+- **WHEN** a payment fails or expires and reserved inventory is released
 - **THEN** the system deletes the ticket availability cache key for that ticket type, so the next read fetches the updated count from PostgreSQL
 
 #### Scenario: Ticket count cache miss falls through to database
@@ -46,11 +50,11 @@ The system SHALL cache remaining ticket counts per ticket type with a 10-second 
 - **THEN** the 10-second TTL ensures the count is refreshed from the database within 10 seconds, bounding maximum staleness
 
 ### Requirement: Cache layer does not affect purchase correctness
-The system SHALL ensure that caching of ticket availability is used only for display purposes; inventory enforcement SHALL always go through the database transaction.
+The system SHALL ensure that caching of ticket availability is used only for display purposes; inventory enforcement SHALL always go through the live PostgreSQL reservation transaction.
 
 #### Scenario: Stale cache shows tickets available but DB has zero
 - **WHEN** a user sees non-zero availability from cache and attempts to purchase
-- **THEN** the purchase flow queries actual inventory from PostgreSQL with `SELECT FOR UPDATE`; if inventory is zero, the purchase is rejected with HTTP 409 regardless of what the cache showed
+- **THEN** the purchase flow attempts the atomic PostgreSQL reservation; if inventory is zero, the purchase is rejected with HTTP 409 regardless of what the cache showed
 
 #### Scenario: No caching on purchase or checkout endpoints
 - **WHEN** a user submits a purchase request

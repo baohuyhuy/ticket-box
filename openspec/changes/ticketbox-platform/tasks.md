@@ -49,11 +49,11 @@
 ## 5. Ticket Purchase & Inventory
 
 - [ ] 5.1 Implement `POST /api/tickets/purchase` — authenticated AUDIENCE only; validate sale window, check `Idempotency-Key` header
-- [ ] 5.2 Implement pessimistic lock: `SELECT ... FOR UPDATE` on `ticket_types.remaining_quantity` within purchase transaction
+- [ ] 5.2 Implement purchase-token validation: require valid short-lived admission token for gated high-demand ticket types before inventory reservation
 - [ ] 5.3 Implement per-user limit gate: Redis `INCRBY` on `limit:{userId}:{concertId}:{ticketTypeId}`; reject if exceeds limit before DB transaction
-- [ ] 5.4 Implement DB-level guard: count paid `order_items` for user + ticket type; reject if sum + new quantity exceeds limit (hard guard inside transaction)
-- [ ] 5.5 On successful inventory decrement: create order (status PENDING_PAYMENT), create order items, return `{orderId, paymentUrl}`
-- [ ] 5.6 Implement order expiry: scheduled job cancels PENDING_PAYMENT orders older than 15 minutes and restores inventory
+- [ ] 5.4 Implement DB-level guard: count PAID orders plus active PENDING_PAYMENT / PENDING_CONFIRMATION reservations for user + ticket type; reject if sum + new quantity exceeds limit inside reservation transaction
+- [ ] 5.5 Implement atomic inventory reservation: conditional PostgreSQL update decrements `ticket_types.remaining_quantity` only when enough inventory remains; create order (status PENDING_PAYMENT) and order items in the same transaction
+- [ ] 5.6 Implement order expiry: scheduled job cancels PENDING_PAYMENT orders older than 15 minutes and releases reserved inventory idempotently
 - [ ] 5.7 Write concurrency integration test: 200 threads simultaneously purchasing the last SVIP ticket — assert exactly 1 succeeds
 - [ ] 5.8 Write per-user limit concurrency test: same user sends 5 concurrent requests for 1 ticket each (limit = 2) — assert at most 2 succeed
 
@@ -108,15 +108,17 @@
 - [ ] 10.2 Implement `RateLimitFilter` (Spring `OncePerRequestFilter`): extract IP and userId; run Lua script; return 429 with `Retry-After` header on exhaustion
 - [ ] 10.3 Configure per-endpoint buckets: purchase endpoint (5 req / 10s burst), read endpoints (60 req / min), default (30 req / 10s)
 - [ ] 10.4 Implement dual-key limiting: check both IP bucket and userId bucket (if authenticated); reject if either is exhausted
-- [ ] 10.5 Implement fail-open: if Redis is unreachable during rate limit check, allow request and log warning
-- [ ] 10.6 Write test: 100 concurrent requests from same IP — assert exactly the allowed burst count succeeds, rest receive 429
+- [ ] 10.5 Implement Redis-backed purchase admission gate: issue short-lived purchase tokens for specific `(userId, concertId, ticketTypeId, quantity)` and cap concurrent admitted buyers per high-demand ticket type
+- [ ] 10.6 Implement fail-open for generic rate limiting: if Redis is unreachable during rate limit check, allow request and log warning; for purchase admission, fail closed for gated ticket types and return retry guidance
+- [ ] 10.7 Write test: 100 concurrent requests from same IP — assert exactly the allowed burst count succeeds, rest receive 429
+- [ ] 10.8 Write test: excess buyers for gated SVIP receive wait/retry response and do not enter purchase transaction
 
 ## 11. Caching
 
 - [ ] 11.1 Implement `ConcertCacheService`: cache-aside for concert listing (key: `concerts:list:page:{n}`, TTL 5 min) and detail (key: `concerts:detail:{id}`, TTL 60s)
 - [ ] 11.2 Implement active cache invalidation: on create/update/cancel concert, delete `concerts:list:*` keys and `concerts:detail:{id}`
-- [ ] 11.3 Implement ticket availability cache: key `tickets:available:{ticketTypeId}`, TTL 10s; read-through on miss; delete on confirmed purchase
-- [ ] 11.4 Ensure purchase endpoint never reads from cache: inventory check always queries PostgreSQL with `SELECT FOR UPDATE`
+- [ ] 11.3 Implement ticket availability cache: key `tickets:available:{ticketTypeId}`, TTL 10s; read-through on miss; delete on reservation and reservation release
+- [ ] 11.4 Ensure purchase endpoint never reads from cache: inventory enforcement always uses the live PostgreSQL reservation transaction
 - [ ] 11.5 Write test: verify cache hit returns same data; verify cache is invalidated within TTL after concert update
 
 ## 12. AI Artist Bio
