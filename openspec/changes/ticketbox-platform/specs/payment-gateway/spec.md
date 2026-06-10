@@ -11,8 +11,8 @@ The system SHALL support initiating a payment session through either VNPAY or Mo
 - **WHEN** a user selects MoMo and submits a purchase request
 - **THEN** the system creates a pending order, calls the MoMo API to create a payment URL, and returns the redirect URL to the client within 2 seconds
 
-### Requirement: Payment result is confirmed synchronously (Mock Gateway)
-For the scope of the project, the system SHALL process the payment synchronously. The gateway acts as a mocked service returning an immediate success or failure response.
+### Requirement: Immediate payment gateway responses are applied synchronously
+For the scope of the project, the mocked gateway SHALL return immediate success or failure responses for the normal path, and the system SHALL apply those explicit responses synchronously. Missing or timed-out responses are not explicit failures and SHALL follow the timeout confirmation flow.
 
 #### Scenario: Successful synchronous payment
 - **WHEN** the backend calls the mock payment gateway and receives a success response
@@ -56,9 +56,17 @@ The system SHALL use a circuit breaker, bulkhead, and strict timeouts to prevent
 - **WHEN** the payment circuit breaker is OPEN
 - **THEN** concert browsing, ticket availability queries, check-in, and admin functions continue to operate normally
 
-### Requirement: Payment timeout is handled synchronously
-The system SHALL treat a timeout during the payment API call as a strict failure, assuming the synchronous mock gateway did not process the charge.
+### Requirement: Payment timeout is handled as an unresolved payment attempt
+The system SHALL treat a timeout during the payment API call as an unknown payment outcome because the gateway may have accepted the charge before the backend stopped waiting.
 
 #### Scenario: Payment API times out
 - **WHEN** the backend call to the gateway does not respond within the strict `@Timeout` limit (e.g., 3 seconds)
-- **THEN** the system marks the order as FAILED, restores inventory (remaining += quantity), and returns HTTP 503 to the client. The user must start a new purchase attempt
+- **THEN** the system marks the order as PENDING_CONFIRMATION, keeps the inventory reservation attached to that order, returns HTTP 202 with the order status and a retry/polling hint, and does not ask the user to start a new purchase attempt
+
+#### Scenario: Timed-out payment later succeeds
+- **WHEN** a trusted gateway webhook or redirect callback confirms payment for an order in PENDING_CONFIRMATION
+- **THEN** the system marks the order as PAID, keeps the inventory consumed, and triggers e-ticket generation and notification exactly once
+
+#### Scenario: Timed-out payment later fails or expires
+- **WHEN** a trusted gateway webhook, redirect callback, or reconciliation job confirms that an order in PENDING_CONFIRMATION was not charged
+- **THEN** the system marks the order as FAILED, releases the inventory reservation, and allows the user to start a new purchase attempt

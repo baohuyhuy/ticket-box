@@ -85,6 +85,7 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 **Decision:**
 - *Circuit Breaker*: Resilience4j `@CircuitBreaker` wraps all VNPAY/MoMo calls. Thresholds: 5 failures in 10-second window → Open; 30s wait → Half-Open probe. When Open, purchase flow returns a user-facing "payment temporarily unavailable" with no charge.
 - *Bulkhead & Timeouts*: Maximum 20 concurrent payment calls via `@Bulkhead(maxConcurrentCalls=20)`. Excess requests are immediately rejected rather than queueing. Additionally, `@Timeout(duration="3s")` ensures no payment thread hangs for more than 3 seconds, preventing thread pool exhaustion during gateway slowdowns.
+- *Timeout Outcome Handling*: A timed-out gateway call is treated as an unknown outcome, not a failed payment. The order moves to `PENDING_CONFIRMATION`, inventory remains reserved for that order, and webhook/redirect callback/reconciliation determines whether the final state becomes `PAID` or `FAILED`.
 - *DB-Validated Idempotency Key*: Client generates a UUID per purchase attempt and sends it as `Idempotency-Key` header. Backend stores `(key → result)` in Redis with 24h TTL. **Crucially, before returning a cached "success" from Redis, the backend validates that the order record actually exists in PostgreSQL.** If it does not (due to a previous DB glitch), the cache is ignored and an error is thrown.
 
 **Alternatives considered:**
@@ -174,7 +175,7 @@ TicketBox is a greenfield concert ticketing platform built for Vietnamese events
 
 **Decision:** Use Redis Pub/Sub for internal event dispatch (purchase-confirmed → notification workers). Not RabbitMQ/Kafka.
 
-**Rationale:** Redis is already in the stack for cache and rate limiting. Redis Pub/Sub is sufficient for at-most-once notification delivery (losing a push notification is acceptable; losing a payment event is not — payment state is handled synchronously in the transaction). Avoids adding a 4th infrastructure service.
+**Rationale:** Redis is already in the stack for cache and rate limiting. Redis Pub/Sub is sufficient for at-most-once notification delivery because payment state is not sourced from notification events; it is persisted on the order from explicit gateway responses and finalized by trusted callbacks or reconciliation when the gateway outcome is unknown. Avoids adding a 4th infrastructure service.
 
 ### D15 — Runtime & Build Stack: Java 25 + Spring Boot 4 + Gradle (Groovy DSL)
 
